@@ -23,12 +23,14 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
+from avisos import Notices
 from core import (
     BASE, BotProblem, Requester, Settings, Store, alias_user_id, caption, chunks,
     extract_links, full_text, normalize_alias,
 )
 
 LOG = logging.getLogger("xbot")
+VERSION = "1.5"
 
 
 @dataclass
@@ -55,6 +57,7 @@ class LegacyService:
         self.tasks: list[asyncio.Task] = []
         self.archive_wakeup = asyncio.Event()
         self.active = False
+        self.notices = Notices(self)
 
     async def startup(self, app: Application):
         public_commands = [
@@ -62,13 +65,18 @@ class LegacyService:
             BotCommand("ayuda", "Cómo usar el bot"),
             BotCommand("estado", "Comprobar que el bot está activo"),
         ]
-        await app.bot.set_my_commands(public_commands)
+        try:
+            async with asyncio.timeout(8):
+                await app.bot.set_my_commands(public_commands)
+        except (TelegramError, TimeoutError) as exc:
+            LOG.warning("Menú de Telegram aplazado: %s. Se continúa el arranque.", type(exc).__name__)
         if self.cfg.owner_id:
             try:
-                await app.bot.set_my_commands(
+                await asyncio.wait_for(app.bot.set_my_commands(
                     public_commands + [
                         BotCommand("id", "Mostrar tu ID de Telegram"),
                         BotCommand("version", "Comprobar la versión instalada"),
+                        BotCommand("anunciar", "Preparar un aviso y confirmar el envío"),
                         BotCommand("canales", "Ver canales detectados"),
                         BotCommand("archivo", "Vincular el canal de archivo"),
                         BotCommand("alias", "Asignar o consultar una etiqueta por ID"),
@@ -82,8 +90,8 @@ class LegacyService:
                         BotCommand("reintentararchivo", "Reintentar las copias pendientes"),
                     ],
                     scope=BotCommandScopeChat(chat_id=self.cfg.owner_id),
-                )
-            except TelegramError as exc:
+                ), timeout=8)
+            except (TelegramError, TimeoutError) as exc:
                 LOG.warning("No se pudo configurar el menú del dueño: %s", type(exc).__name__)
         self.tasks = [
             asyncio.create_task(self.download_loop(app), name="descargas"),
@@ -92,11 +100,12 @@ class LegacyService:
         identity = app.bot.username
         LOG.info("Bot activo: @%s. Acceso abierto a todos los chats privados.", identity)
         if not self.cfg.owner_id:
-            LOG.info("Obtén tu ID con /id y vuelve a ejecutar configurar.py para establecer OWNER_ID.")
+            LOG.info("Obtén tu ID con /id y configura OWNER_ID en Environment.")
         if not self.cfg.archive_id:
-            LOG.info("Canal aún sin vincular. Las pruebas se envían solamente al solicitante.")
+            LOG.info("Falta ARCHIVE_CHAT_ID. Los originales quedan pendientes en la base.")
 
     async def shutdown(self, app: Application):
+        await self.notices.shutdown()
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -126,13 +135,19 @@ class LegacyService:
 
     async def version(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(
-            "Descargador de X/Twitter · v1.3"
+            f"Descargador de X/Twitter · v{VERSION}"
         )
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "✅ Bot activo."
         if self.is_owner(update):
+            counts = self.store.inbox_counts()
             text += (
+                f"\nVersión: v{VERSION}"
+                f"\nRecepción: {'activa' if self.workers_ok() else 'revisar servicio'}"
+                f"\nWebhook: {self.webhook_state}"
+                f"\nPendientes en Telegram (última consulta): {self.webhook_pending if self.webhook_pending is not None else 'sin datos'}"
+                f"\nRecepciones pendientes: {counts.get('pending',0)} · agotadas: {counts.get('failed',0)}"
                 f"\nDescarga en curso: {'sí' if self.active else 'no'}"
                 f"\nSolicitudes esperando: {self.queue.qsize()}"
                 f"\nCanal de archivo: {self.cfg.archive_id or 'sin configurar'}"
@@ -268,6 +283,7 @@ class LegacyService:
             set_key(str(BASE / ".env"), "ARCHIVE_CHAT_ID", str(chat_id))
             self.cfg.archive_id = chat_id
             self.store.remember_channel(chat_id, chat.title or str(chat_id))
+            self.recover_originals()
             self.archive_wakeup.set()
         except BotProblem as exc:
             await update.effective_message.reply_text(str(exc))
@@ -293,6 +309,10 @@ class LegacyService:
         chat = update.effective_chat
         if chat and chat.type == ChatType.CHANNEL:
             self.store.remember_channel(chat.id, chat.title or str(chat.id))
+        elif chat and chat.type == ChatType.PRIVATE and update.my_chat_member:
+            status = update.my_chat_member.new_chat_member.status
+            if status in ("kicked", "member"):
+                self.store.notice_block(chat.id, status == "kicked")
 
 
     async def edit_status(self, app: Application, job: Job, text: str):
@@ -301,15 +321,18 @@ class LegacyService:
                 chat_id=job.chat_id, message_id=job.status_message_id, text=text,
             )
 
-    async def run_downloader(self, job: Job, folder: Path) -> dict:
+    async def run_downloader(self, job: Job, folder: Path, *, maximum: int | None = None) -> dict:
         args = [
             sys.executable, str(BASE / "descarga.py"), "--url", job.url,
-            "--folder", str(folder), "--maximum", str(self.cfg.max_download_bytes),
+            "--folder", str(folder), "--maximum", str(maximum or self.cfg.max_download_bytes),
             "--upload-limit", str(self.cfg.max_upload_bytes),
         ]
         process = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             start_new_session=os.name == "posix",
+            env={key: value for key, value in os.environ.items() if key not in {
+                "BOT_TOKEN", "WEBHOOK_SECRET", "DATABASE_URL", "USER_ALIASES_JSON", "NOTICE_USER_IDS",
+            }},
         )
         try:
             await asyncio.wait_for(process.wait(), timeout=self.cfg.request_timeout)
@@ -404,11 +427,16 @@ def build_application(cfg: Settings, *, polling: bool = True, request=None) -> A
         )
     app = builder.build()
     app.bot_data["service"] = service
-    private = filters.ChatType.PRIVATE
+    private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
+    # Archive commands too, including unknown commands. Never execute an edit.
+    app.add_handler(MessageHandler(private & filters.COMMAND, service.archive_command), group=-2)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.UpdateType.EDITED_MESSAGE,
+                                   service.archive_edit), group=-2)
     for command, callback in (
         ("start", service.start), ("ayuda", service.help), ("help", service.help),
         ("id", service.identify), ("estado", service.status),
         ("health", service.status), ("version", service.version),
+        ("anunciar", service.notices.preview),
         ("canales", service.channel_list), ("archivo", service.bind_archive),
         ("alias", service.alias_command), ("aliases", service.aliases_list),
         ("sinalias", service.alias_remove), ("exportaralias", service.aliases_export),
@@ -417,6 +445,7 @@ def build_application(cfg: Settings, *, polling: bool = True, request=None) -> A
         ("retirar", service.withdraw),
     ):
         app.add_handler(CommandHandler(command, callback, filters=private))
+    app.add_handler(CallbackQueryHandler(service.notices.decide, pattern=r"^av_"))
     app.add_handler(CallbackQueryHandler(service.withdrawal_callback, pattern=r"^rt_"))
     app.add_handler(MessageHandler(private & ~filters.COMMAND, service.message))
     app.add_handler(TypeHandler(Update, service.observe), group=-1)
@@ -436,7 +465,7 @@ def main() -> int:
             raise BotProblem("Falta FFmpeg. Instálalo en tu Mac con: brew install ffmpeg")
         app = build_application(cfg)
         app.run_polling(
-            allowed_updates=["message", "channel_post", "my_chat_member", "callback_query"],
+            allowed_updates=["message", "edited_message", "channel_post", "my_chat_member", "callback_query"],
             drop_pending_updates=False, timeout=30, bootstrap_retries=3,
         )
         return 0
