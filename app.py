@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import sys
@@ -30,7 +31,7 @@ from core import (
 )
 
 LOG = logging.getLogger("xbot")
-VERSION = "1.5"
+VERSION = "1.6"
 
 
 @dataclass
@@ -57,6 +58,7 @@ class LegacyService:
         self.tasks: list[asyncio.Task] = []
         self.archive_wakeup = asyncio.Event()
         self.active = False
+        self.last_download = "sin pruebas ni descargas desde el arranque"
         self.notices = Notices(self)
 
     async def startup(self, app: Application):
@@ -76,6 +78,7 @@ class LegacyService:
                     public_commands + [
                         BotCommand("id", "Mostrar tu ID de Telegram"),
                         BotCommand("version", "Comprobar la versión instalada"),
+                        BotCommand("pruebax", "Probar un video de X sin enviar avisos"),
                         BotCommand("anunciar", "Preparar un aviso y confirmar el envío"),
                         BotCommand("canales", "Ver canales detectados"),
                         BotCommand("archivo", "Vincular el canal de archivo"),
@@ -130,7 +133,8 @@ class LegacyService:
 
     async def identify(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(
-            f"Tu ID de Telegram: {update.effective_user.id}"
+            f"Tu ID de Telegram: {update.effective_user.id}\n"
+            f"Administrador: {'sí' if self.notices.owner_chat(update) else 'no'}"
         )
 
     async def version(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -150,6 +154,7 @@ class LegacyService:
                 f"\nRecepciones pendientes: {counts.get('pending',0)} · agotadas: {counts.get('failed',0)}"
                 f"\nDescarga en curso: {'sí' if self.active else 'no'}"
                 f"\nSolicitudes esperando: {self.queue.qsize()}"
+                f"\nÚltima extracción de X: {self.last_download}"
                 f"\nCanal de archivo: {self.cfg.archive_id or 'sin configurar'}"
                 f"\nCopias pendientes de archivo: {self.store.pending()}"
                 f"\nEtiquetas guardadas: {len(self.store.all_aliases())}"
@@ -344,11 +349,23 @@ class LegacyService:
                     else:
                         process.kill()
             await process.wait()
+            self.last_download = "proceso interrumpido o tiempo agotado"
             raise
         manifest = folder / "resultado.json"
         if not manifest.is_file():
+            self.last_download = "proceso sin resultado"
             raise BotProblem("El proceso de descarga terminó sin un archivo válido.")
         result = json.loads(manifest.read_text(encoding="utf-8"))
+        # Only diagnostic tags, never the user's URL, post text or upstream errors.
+        tags = [tag for tag in result.get("trace", []) if isinstance(tag, str)
+                and re.fullmatch(r"[A-Za-z0-9_./-]{1,32}:[A-Z0-9_]{1,24}", tag)]
+        provider = result.get("post", {}).get("provider") or ""
+        if not re.fullmatch(r"[A-Za-z0-9_./+-]{1,60}", provider):
+            provider = "fuente sin identificar"
+        self.last_download = f"OK · {provider}" if result.get("ok") else "falló"
+        if tags:
+            self.last_download += " · " + ", ".join(tags[:8])
+        LOG.log(logging.INFO if result.get("ok") else logging.WARNING, "X: %s", self.last_download)
         if not result.get("ok"):
             raise BotProblem(result.get("error") or "No se pudo descargar el contenido.")
         return result["post"]
@@ -437,6 +454,7 @@ def build_application(cfg: Settings, *, polling: bool = True, request=None) -> A
         ("id", service.identify), ("estado", service.status),
         ("health", service.status), ("version", service.version),
         ("anunciar", service.notices.preview),
+        ("pruebax", service.notices.test_video),
         ("canales", service.channel_list), ("archivo", service.bind_archive),
         ("alias", service.alias_command), ("aliases", service.aliases_list),
         ("sinalias", service.alias_remove), ("exportaralias", service.aliases_export),

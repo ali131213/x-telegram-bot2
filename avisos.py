@@ -20,8 +20,9 @@ from core import BotProblem, alias_user_id, clip, units
 LOG = logging.getLogger("xbot")
 ACTIVE = ("🟢 HotDeliveryBot está activo.\n\n"
           "Ya puedes enviarme enlaces de X/Twitter para descargar videos y fotos.")
-# A small public photo; used only on explicit confirmation of the status notice.
-CHECK_URL = "https://x.com/i/status/463440424141459456"
+# Small public MP4. Only /pruebax or confirmation of the default notice runs this.
+CHECK_URL = "https://x.com/i/status/1790637656616943991"
+ADMIN_ONLY = "Solo el administrador puede usar este comando en privado. Comprueba tu cuenta con /id."
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,8 @@ class Notices:
         self.service = service
         self.draft: Draft | None = None
         self.task: asyncio.Task | None = None
+        self.checking = False
+        self.check_detail = ""
 
     async def shutdown(self):
         self.draft = None
@@ -61,7 +64,7 @@ class Notices:
         message = update.message
         if not message or not self.owner_chat(update):
             if message:
-                await message.reply_text("Comando no disponible.")
+                await message.reply_text(ADMIN_ONLY)
             return
         if self.task and not self.task.done():
             await message.reply_text("Ya hay un aviso en curso. Espera el resultado.")
@@ -85,7 +88,7 @@ class Notices:
             return
         labels = self.service.store.all_aliases()
         names = ", ".join(f"{labels[uid]} ({uid})" if uid in labels else str(uid) for uid in ids)
-        check = "Al confirmar comprobaré la descarga de X.\n" if body == ACTIVE else ""
+        check = "Al confirmar probaré la descarga de un video de X.\n" if body == ACTIVE else ""
         token = secrets.token_hex(12)
         reply = await message.reply_text(
             f"Vista previa · {len(ids)} destinatario(s)\n{clip(names, 680)}\n\n"
@@ -123,34 +126,70 @@ class Notices:
         await query.edit_message_text(progress)
         self.task = asyncio.create_task(self._run(context.bot, draft), name="aviso-manual")
 
+    async def test_video(self, update, context):
+        message = update.message
+        if not message:
+            return
+        if not self.owner_chat(update):
+            await message.reply_text(ADMIN_ONLY)
+            return
+        if self.checking:
+            await message.reply_text("Ya hay una prueba de X en curso.")
+            return
+        progress = await message.reply_text("Probando la descarga de un video público de X…")
+        ok = await self.check_download()
+        title = "✅ Video de prueba descargado y verificado." if ok else "No se pudo verificar el video de prueba."
+        result = f"{title}\n{self.check_detail}\nNo se envió ningún aviso."
+        try:
+            await progress.edit_text(result)
+        except TelegramError:
+            await message.reply_text(result)
+
     async def check_download(self):
         svc = self.service
-        if (not svc.workers_ok() or not svc.store.healthy or svc.active or not svc.queue.empty()
-                or svc.webhook_state not in ("registrado", "restablecido", "sin comprobar")):
+        if self.checking or svc.active or not svc.queue.empty():
+            self.check_detail = "Hay otra descarga o prueba en curso. Vuelve a intentarlo al terminar."
             return False
+        if (not svc.workers_ok() or not svc.store.healthy
+                or svc.webhook_state not in ("registrado", "restablecido", "sin comprobar")):
+            self.check_detail = "El servicio no está listo. Revisa /estado."
+            return False
+        self.checking = True
+        self.check_detail = "La respuesta no contiene un MP4 válido."
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(55):
                 with TemporaryDirectory(prefix="xbot_check_") as tmp:
                     folder = Path(tmp)
                     result = await svc.run_downloader(SimpleNamespace(url=CHECK_URL), folder,
                                                       maximum=5_000_000)
                     for media in result["media"]:
                         path = Path(media["path"])
-                        if media["kind"] != "photo" or not path.is_file():
+                        if (media["kind"] != "video" or not path.is_file()
+                                or not 0 < path.stat().st_size <= 5_000_000
+                                or any(media.get(key, 0) <= 0 for key in ("width", "height", "duration"))):
                             continue
-                        with path.open("rb") as photo:
-                            head = photo.read(12)
-                        if head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")) or head[8:] == b"WEBP":
+                        with path.open("rb") as video:
+                            head = video.read(12)
+                        if head[4:8] == b"ftyp":
+                            self.check_detail = (f"{media['width']} × {media['height']} · "
+                                                 f"{media['duration']:.1f} s · {svc.last_download}")
                             return True
+        except TimeoutError:
+            self.check_detail = "Se agotó el tiempo de la prueba de X."
+        except BotProblem as exc:
+            self.check_detail = f"{exc}\nDiagnóstico: {svc.last_download}"
         except Exception as exc:
+            self.check_detail = "Error al preparar la prueba. Consulta los registros de Render."
             LOG.warning("Prueba manual de descarga: %s", type(exc).__name__)
+        finally:
+            self.checking = False
         return False
 
     async def _run(self, bot, draft):
         try:
             if draft.body == ACTIVE and not await self.check_download():
-                result = ("No se envió el aviso. No pude confirmar la descarga de prueba de X. "
-                          "Revisa /estado y vuelve a usar /anunciar cuando no haya descargas en curso.")
+                result = ("No se envió el aviso. No pude confirmar la descarga de un video de X.\n"
+                          f"{self.check_detail}\nUsa /pruebax para comprobarlo sin enviar avisos.")
             else:
                 result = await self._deliver(bot, draft)
         except Exception as exc:

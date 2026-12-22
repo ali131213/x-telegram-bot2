@@ -1,8 +1,9 @@
-"""Isolated download process. Public posts only; no X login or paid API."""
+"""Downloads of public X media, isolated from Telegram; no credentials or cookies."""
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,79 @@ import yt_dlp
 
 from core import BotProblem, extract_links
 
-USER_AGENT = "XTelegramArchive/1.0 (small personal downloader)"
+USER_AGENT = "XTelegramArchive/1.6 (small personal downloader)"
+PUBLIC_APIS = (
+    ("Fx-v2", "https://api.fxtwitter.com/2/status/"),
+    ("Vx", "https://api.vxtwitter.com/i/status/"),
+    ("Fx-v1", "https://api.fxtwitter.com/status/"),
+)
+
+
+class SourceError(BotProblem):
+    """A runtime error with a short, non-sensitive diagnostic tag."""
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def reason_for(exc):
+    if isinstance(exc, SourceError):
+        return exc.reason
+    if isinstance(exc, httpx.HTTPStatusError):
+        return "HTTP_" + str(exc.response.status_code)
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, subprocess.TimeoutExpired)):
+        return "TIEMPO"
+    if isinstance(exc, (json.JSONDecodeError, KeyError, ValueError, TypeError)):
+        return "RESPUESTA"
+    # Never include the upstream text, the request URL or file paths in Telegram/logs.
+    msg = str(exc).lower()
+    if "certificate_verify_failed" in msg or "certificate verify failed" in msg:
+        return "TLS"
+    if "too many requests" in msg or "rate limit" in msg or "rate-limit" in msg:
+        return "HTTP_429"
+    if "sign in" in msg or "login required" in msg or "log in" in msg:
+        return "ACCESO"
+    if "no video could be found" in msg or "no video formats" in msg:
+        return "SIN_MEDIOS"
+    if "timed out" in msg:
+        return "TIEMPO"
+    if "filesize" in msg or "max-filesize" in msg:
+        return "TAMANO"
+    match = re.search(r"http error (\d{3})", msg)
+    if match:
+        return "HTTP_" + match[1]
+    if isinstance(exc, OSError) and exc.errno == 28:
+        return "DISCO"
+    if isinstance(exc, httpx.RequestError):
+        return "RED"
+    if isinstance(exc, (subprocess.CalledProcessError, BotProblem)):
+        return "FORMATO"
+    return "EXTRACCION"
+
+
+def failure_message(trace):
+    reasons = {part.split(":")[-1] for part in trace}
+    if "DISCO" in reasons:
+        return "El servidor no tiene espacio para preparar este archivo."
+    if "TAMANO" in reasons:
+        return "Una versión del video supera el límite de descarga y no encontré otra que pueda entregar."
+    if "FORMATO" in reasons or "INCOMPLETO" in reasons:
+        return "Recibí archivos incompletos o sin una pista de video válida. Inténtalo más tarde."
+    if "HTTP_429" in reasons:
+        return "Se alcanzó un límite temporal de consultas. Espera unos minutos antes de reenviar el enlace."
+    if "ACCESO" in reasons or "HTTP_401" in reasons:
+        return "No se pudo acceder a esta publicación sin iniciar sesión. Comprueba si es pública."
+    if "SIN_MEDIOS" in reasons:
+        return "No encontré fotos ni videos públicos descargables en esa publicación."
+    if "HTTP_403" in reasons:
+        return "Una fuente rechazó el acceso y las demás no devolvieron un archivo. Prueba más tarde."
+    if "HTTP_404" in reasons:
+        return "No encontré la publicación disponible públicamente. Revisa el enlace."
+    if "TIEMPO" in reasons:
+        return "La consulta tardó demasiado. Inténtalo más tarde."
+    if reasons & {"TLS", "RED"}:
+        return "Falló la conexión con las fuentes de descarga. Inténtalo más tarde."
+    return "No se pudo obtener un archivo de las fuentes públicas. Prueba otra publicación o inténtalo después."
 
 
 def validate_cdn(url: str) -> str:
@@ -22,13 +95,12 @@ def validate_cdn(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if (parsed.scheme != "https" or not (host == "twimg.com" or host.endswith(".twimg.com"))
             or parsed.username or parsed.password or parsed.port not in (None, 443)):
-        raise BotProblem("El enlace multimedia no pertenece al CDN de X.")
+        raise SourceError("ORIGEN")
     return url
 
 
 def original_photo(url: str) -> str:
-    validate_cdn(url)
-    parsed = urlsplit(url)
+    parsed = urlsplit(validate_cdn(url))
     query = dict(parse_qsl(parsed.query))
     query["name"] = "orig"
     return urlunsplit(parsed._replace(query=urlencode(query)))
@@ -42,92 +114,180 @@ def fetch_file(client: httpx.Client, url: str, path: Path, maximum: int):
                 current = validate_cdn(urljoin(current, response.headers["location"]))
                 continue
             response.raise_for_status()
-            if int(response.headers.get("content-length", "0")) > maximum:
-                raise BotProblem(f"Este archivo supera el límite de descarga de {maximum // 1_000_000} MB.")
+            announced = int(response.headers.get("content-length") or "0")
+            if announced > maximum:
+                raise SourceError("TAMANO")
+            if response.status_code == 206:
+                whole = response.headers.get("content-range", "").split("/")[-1]
+                if not whole.isdigit() or int(whole) != announced:
+                    raise SourceError("INCOMPLETO")
             size = 0
             with path.open("wb") as output:
                 for data in response.iter_bytes(128 * 1024):
                     size += len(data)
                     if size > maximum:
-                        raise BotProblem(f"Este archivo supera el límite de descarga de {maximum // 1_000_000} MB.")
+                        raise SourceError("TAMANO")
                     output.write(data)
-            if not size:
-                raise BotProblem("X devolvió un archivo vacío.")
+            if size == 0 or (announced and not response.headers.get("content-encoding") and size != announced):
+                raise SourceError("INCOMPLETO")
             return
-    raise BotProblem("Demasiadas redirecciones al descargar desde X.")
+    raise SourceError("REDIRECCION")
 
 
 def video_variants(item: dict) -> list[str]:
-    variants = item.get("variants") or item.get("formats") or []
-    mp4s = [
-        v for v in variants
-        if ".mp4" in str(v.get("url", "")) or v.get("content_type") == "video/mp4"
-    ]
-    mp4s.sort(key=lambda v: (int(v.get("bitrate") or 0), int(v.get("height") or 0)), reverse=True)
-    result = [v["url"] for v in mp4s if v.get("url")]
-    if item.get("url") and item["url"] not in result:
-        result.append(item["url"])
-    return result
+    options = []
+    for group in ("formats", "variants"):
+        for v in item.get(group) or []:
+            if not isinstance(v, dict) or not isinstance(v.get("url"), str):
+                continue
+            if (".mp4" in v["url"].lower() or v.get("container") == "mp4"
+                    or v.get("content_type") == "video/mp4"):
+                def number(value):
+                    return int(value) if str(value).isdigit() else 0
+                options.append((number(v.get("bitrate") or v.get("bit_rate")), number(v.get("height")), v["url"]))
+    ordered = [u for _, _, u in sorted(options, reverse=True)]
+    if item.get("url"):
+        ordered.append(item["url"])
+    return list(dict.fromkeys(u for u in ordered if isinstance(u, str) and ".m3u8" not in u.lower()))
 
 
-def fx_download(url: str, folder: Path, maximum: int) -> dict:
-    post_id = url.rsplit("/", 1)[-1]
-    with httpx.Client(timeout=httpx.Timeout(45, connect=15), follow_redirects=False,
-                      headers={"User-Agent": USER_AGENT}) as client:
-        response = client.get(f"https://api.fxtwitter.com/status/{post_id}")
-        response.raise_for_status()
-        result = response.json()
-        if result.get("code") != 200 or not isinstance(result.get("tweet"), dict):
-            raise BotProblem("La publicación no está disponible públicamente.")
-        tweet = result["tweet"]
-        author = tweet.get("author") or {}
-        media = tweet.get("media") or {}
-        items = media.get("all") or (media.get("photos") or []) + (media.get("videos") or [])
-        if not items:
-            raise BotProblem("Esta publicación no contiene fotos ni videos descargables.")
-        if len(items) > 20:
-            raise BotProblem("La publicación contiene más de 20 archivos; no se descargó parcialmente.")
-        post = {
-            "url": url, "author": author.get("name"), "handle": author.get("screen_name"),
-            "text": tweet.get("text") or "", "media": [], "provider": "FxTwitter",
-        }
-        failures = []
-        for index, item in enumerate(items, 1):
-            kind = item.get("type")
+def public_media(payload, source, post_id):
+    """Normalize Fx v1, Fx v2 and Vx; only use an embedded quote if no media belongs to the post."""
+    if not isinstance(payload, dict):
+        raise SourceError("RESPUESTA")
+    code = payload.get("code", 200)
+    if str(code) != "200":
+        raise SourceError("HTTP_" + str(code) if re.fullmatch(r"[45][0-9]{2}", str(code)) else "RESPUESTA")
+    vx = source == "Vx"
+    tweet = payload if vx else payload.get("status") or payload.get("tweet")
+    if not isinstance(tweet, dict) or str(tweet.get("tweetID" if vx else "id")) != post_id:
+        raise SourceError("RESPUESTA")
+
+    def get_items(t):
+        media = t.get("media") or {}
+        items = t.get("media_extended") if vx else media.get("all") or (
+            (media.get("photos") or []) + (media.get("videos") or []))
+        return [m for m in (items or []) if isinstance(m, dict)]
+
+    items = get_items(tweet)
+    quote = tweet.get("qrt" if vx else "quote")
+    if not items and isinstance(quote, dict) and get_items(quote):
+        tweet, items = quote, get_items(quote)
+    if not items:
+        raise SourceError("SIN_MEDIOS")
+    if len(items) > 20:
+        raise SourceError("DEMASIADOS")
+    author = tweet.get("author") or {}
+    return {"author": tweet.get("user_name") if vx else author.get("name"),
+            "handle": tweet.get("user_screen_name") if vx else author.get("screen_name"),
+            "text": tweet.get("text") or "", "items": items}
+
+
+def _kind(item):
+    if item.get("type") in ("photo", "image"):
+        return "photo"
+    if item.get("type") in ("video", "gif", "animated_gif"):
+        return "video"
+    return "unknown"
+
+
+def _read_item(client, item, index, folder, maximum, source, trace, failed):
+    kind = _kind(item)
+    if kind == "photo":
+        direct = item.get("url", "")
+        if not isinstance(direct, str) or not direct:
+            return None
+        try:
+            candidates = list(dict.fromkeys([original_photo(direct), direct]))
+        except Exception as exc:
+            trace.append(f"{source}/foto:{reason_for(exc)}")
+            return None
+    else:
+        candidates = video_variants(item) if kind == "video" else []
+    if not candidates:
+        trace.append(f"{source}/medio:SIN_VARIANTE")
+    for candidate in candidates[:8]:
+        if candidate in failed:
+            continue
+        path = folder / f"video_{index:02d}.mp4" if kind == "video" else folder / f"foto_{index:02d}.jpg"
+        try:
+            fetch_file(client, candidate, path, maximum)
+            with path.open("rb") as fd:
+                head = fd.read(16)
             if kind == "photo":
-                photo_url = original_photo(item["url"])
-                extension = dict(parse_qsl(urlsplit(photo_url).query)).get("format")
-                extension = extension or Path(urlsplit(photo_url).path).suffix.lstrip(".") or "jpg"
-                if extension not in ("jpg", "jpeg", "png", "webp"):
-                    extension = "jpg"
-                path = folder / f"foto_{index:02d}.{extension}"
-                try:
-                    fetch_file(client, photo_url, path, maximum)
-                    post["media"].append({"path": str(path), "kind": "photo", "label": f"Foto {index}/{len(items)}"})
-                except Exception:
-                    failures.append(f"Foto {index}: no se pudo descargar el original.")
-            elif kind in ("video", "gif", "animated_gif"):
-                path = folder / f"video_{index:02d}.mp4"
-                for variant in video_variants(item):
-                    try:
-                        fetch_file(client, variant, path, maximum)
-                        # A playlist is handled by yt-dlp, not mislabelled as MP4.
-                        with path.open("rb") as check:
-                            is_playlist = check.read(7).startswith(b"#EXTM3U")
-                        if is_playlist:
-                            raise BotProblem("El video utiliza una lista HLS.")
-                        post["media"].append({"path": str(path), "kind": "video", "label": f"Video {index}/{len(items)}"})
-                        break
-                    except Exception:
-                        path.unlink(missing_ok=True)
-                else:
-                    failures.append(f"Video {index}: no se pudo descargar.")
+                if head.startswith(b"\x89PNG\r\n\x1a\n"):
+                    path = path.rename(path.with_suffix(".png"))
+                elif head[8:12] == b"WEBP":
+                    path = path.rename(path.with_suffix(".webp"))
+                elif not head.startswith(b"\xff\xd8\xff"):
+                    raise SourceError("FORMATO")
             else:
-                failures.append(f"Archivo {index}: formato no compatible.")
-        if not post["media"]:
-            raise BotProblem("No se pudo descargar el contenido de esta publicación.")
-        post["warnings"] = failures
-        return post
+                if head[4:8] not in (b"ftyp", b"moov", b"mdat", b"free", b"wide"):
+                    raise SourceError("FORMATO")
+                attrs = probe(path)
+                if not attrs["width"] or not attrs["height"] or attrs["duration"] <= 0:
+                    raise SourceError("INCOMPLETO")
+            return {"path": str(path), "kind": kind, "label": f"Archivo {index}"}
+        except Exception as exc:
+            path.unlink(missing_ok=True)
+            reason = reason_for(exc)
+            trace.append(f"{source}/{kind}:{reason}")
+            if reason in ("TAMANO", "ORIGEN", "FORMATO", "INCOMPLETO", "HTTP_404"):
+                failed.add(candidate)
+            if reason in ("HTTP_429", "DISCO"):
+                break
+    return None
+
+
+def fx_download(url: str, folder: Path, maximum: int, *, trace=None) -> dict:
+    post_id = url.rsplit("/", 1)[-1]
+    trace = [] if trace is None else trace
+    result, slots, layout, failed, used = None, {}, [], set(), []
+    with httpx.Client(timeout=httpx.Timeout(30, connect=8), follow_redirects=False,
+                      headers={"User-Agent": USER_AGENT}) as client:
+        for source, endpoint in PUBLIC_APIS:
+            try:
+                response = client.get(endpoint + post_id, timeout=12)
+                response.raise_for_status()
+                current = public_media(response.json(), source, post_id)
+            except Exception as exc:
+                trace.append(f"{source}/post:{reason_for(exc)}")
+                continue
+            items = current.pop("items")
+            kinds = [_kind(item) for item in items]
+            # Keep the order and the media already recovered from the first source.
+            # Never merge incompatible lists by blindly using an index.
+            if result and layout != kinds:
+                trace.append(f"{source}/post:ORDEN_DISTINTO")
+                continue
+            for i, item in enumerate(items, 1):
+                if i in slots:
+                    continue
+                media = _read_item(client, item, i, folder, maximum, source, trace, failed)
+                if media:
+                    if not result:
+                        result, layout = current, kinds
+                    slots[i] = media
+                    if source not in used:
+                        used.append(source)
+            if len(slots) == len(items):
+                break
+    if not slots:
+        raise SourceError("SIN_ARCHIVOS")
+    # If a post has photos but none of its videos succeeded, keep the photos
+    # and try to fill the missing video slots using the X-only extractor.
+    missing_video = [i for i, kind in enumerate(layout, 1) if kind == "video" and i not in slots]
+    if missing_video and len(missing_video) == layout.count("video"):
+        try:
+            extra = ytdlp_download(url, folder, maximum, trace=trace)
+            if len(extra["media"]) == len(missing_video):
+                slots.update(zip(missing_video, extra["media"]))
+                used.append(extra["provider"])
+        except SourceError:
+            pass
+    warnings = [f"Archivo {i}: no se pudo descargar." for i in range(1, len(layout) + 1) if i not in slots]
+    return {**result, "url": url, "provider": "+".join(used),
+            "media": [slots[i] for i in sorted(slots)], "warnings": warnings}
 
 
 class QuietLogger:
@@ -136,63 +296,59 @@ class QuietLogger:
     def error(self, message): pass
 
 
-def ytdlp_download(url: str, folder: Path, maximum: int) -> dict:
-    """Backup for public videos when the public metadata service is unavailable."""
-    issues = []
+def ytdlp_download(url: str, folder: Path, maximum: int, *, trace=None) -> dict:
+    """Allow X/Twitter posts only. Do not follow arbitrary links from a post."""
+    trace = [] if trace is None else trace
     for api in ("graphql", "syndication"):
+        source = f"yt-dlp/{api}"
         attempt = folder / api
         attempt.mkdir(exist_ok=True)
-        downloaded = []
-
-        def completed(data):
-            if data.get("status") == "finished":
-                downloaded.append(data["filename"])
 
         def progress(data):
             if max(data.get("downloaded_bytes") or 0, data.get("total_bytes") or 0) > maximum:
-                raise BotProblem(f"El video supera el límite de descarga de {maximum // 1_000_000} MB.")
+                raise SourceError("TAMANO")
 
         options = {
-            "format": "best[ext=mp4]/best",
-            "outtmpl": str(attempt / "%(id)s.%(ext)s"),
-            "quiet": True, "no_warnings": True, "logger": QuietLogger(),
-            "socket_timeout": 25, "retries": 2, "fragment_retries": 2,
-            "max_filesize": maximum, "max_downloads": 20, "noplaylist": False,
+            "format": (f"best[ext=mp4][protocol=https][filesize<=?{maximum}]/"
+                       f"best[ext=mp4][filesize<=?{maximum}]/best[filesize<=?{maximum}]"),
+            "outtmpl": str(attempt / "%(playlist_index)03d-%(id)s.%(ext)s"),
+            "quiet": True, "noprogress": True, "no_warnings": True, "logger": QuietLogger(),
+            "socket_timeout": 15, "retries": 1, "fragment_retries": 1, "skip_unavailable_fragments": False,
+            "max_filesize": maximum, "playlistend": 20, "noplaylist": False,
+            "allowed_extractors": ["twitter"], "extract_flat": True,
             "extractor_args": {"twitter": {"api": [api]}},
-            "progress_hooks": [progress], "postprocessor_hooks": [completed],
-            "cachedir": False,
+            "progress_hooks": [progress], "cachedir": False,
+            # Use the system CA bundle installed by the Dockerfile; TLS remains verified.
+            "compat_opts": {"no-certifi"},
         }
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(url, download=True)
-            entries = (info.get("entries") or [info]) if info else []
-            entries = [e for e in entries if e]
-            files = [
-                p for p in attempt.iterdir()
-                if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")
-            ]
+            entries = [e for e in (info.get("entries") or [info]) if e] if info else []
+            files = sorted(p for p in attempt.iterdir()
+                           if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov"))
             if not files:
-                raise BotProblem("No se obtuvo un video público.")
+                raise SourceError("SIN_VIDEO")
+            for path in files:
+                if path.stat().st_size > maximum:
+                    raise SourceError("TAMANO")
+                if probe(path)["duration"] <= 0:
+                    raise SourceError("INCOMPLETO")
             first = entries[0] if entries else info
             return {
                 "url": url,
                 "author": info.get("uploader") or first.get("uploader"),
                 "handle": info.get("uploader_id") or first.get("uploader_id"),
                 "text": info.get("description") or first.get("description") or "",
-                "media": [
-                    {"path": str(p), "kind": "video", "label": f"Video {i}/{len(files)}"}
-                    for i, p in enumerate(sorted(files), 1)
-                ],
-                "provider": f"yt-dlp/{api}",
-                "warnings": ["Se descargaron los videos, pero no se pudo comprobar si había fotos adicionales."],
+                "media": [{"path": str(p), "kind": "video", "label": f"Video {i}/{len(files)}"}
+                          for i, p in enumerate(files, 1)],
+                "provider": source,
+                "warnings": ["Se recuperó video; no se pudo comprobar si había fotos adicionales."],
             }
         except Exception as exc:
-            issues.append(type(exc).__name__)
+            trace.append(f"{source}:{reason_for(exc)}")
             shutil.rmtree(attempt, ignore_errors=True)
-    raise BotProblem(
-        "X no permitió obtener este contenido público. Puede estar eliminado, ser privado, "
-        "requerir iniciar sesión o existir un bloqueo temporal. Prueba otro enlace o inténtalo más tarde."
-    )
+    raise SourceError("SIN_ARCHIVOS")
 
 
 def probe(path: Path) -> dict:
@@ -243,17 +399,23 @@ def split_video(path: Path, maximum: int) -> list[Path]:
     )
 
 
-def download(url: str, folder: Path, maximum: int, upload_limit: int) -> dict:
+def download(url: str, folder: Path, maximum: int, upload_limit: int, *, trace=None) -> dict:
     links = extract_links(url)
     if len(links) != 1:
         raise BotProblem("Envía un enlace válido a una publicación de X.")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise BotProblem("Falta FFmpeg. En tu Mac ejecuta: brew install ffmpeg")
     folder.mkdir(parents=True, exist_ok=True)
+    trace = [] if trace is None else trace
     try:
-        post = fx_download(links[0], folder, maximum)
-    except Exception:
-        post = ytdlp_download(links[0], folder, maximum)
+        post = fx_download(links[0], folder, maximum, trace=trace)
+    except Exception as exc:
+        if not isinstance(exc, SourceError):
+            trace.append("fuentes:" + reason_for(exc))
+        try:
+            post = ytdlp_download(links[0], folder, maximum, trace=trace)
+        except SourceError as final:
+            raise BotProblem(failure_message(trace)) from final
     prepared, warnings = [], list(post.get("warnings") or [])
     for media in post["media"]:
         path = Path(media["path"])
@@ -271,8 +433,10 @@ def download(url: str, folder: Path, maximum: int, upload_limit: int) -> dict:
                     label += f" · Parte {number}/{len(parts)} · sin recomprimir"
                 prepared.append({**media, "path": str(part), "label": label, **attributes})
         except BotProblem as exc:
+            trace.append("preparacion:" + reason_for(exc))
             warnings.append(str(exc))
-        except Exception:
+        except Exception as exc:
+            trace.append("preparacion:" + reason_for(exc))
             warnings.append(f"{media['label']}: no se pudo preparar el archivo para Telegram.")
     if not prepared:
         raise BotProblem("No se pudo preparar ningún archivo. " + " ".join(warnings))
@@ -291,12 +455,15 @@ def main():
     parser.add_argument("--maximum", type=int, default=600_000_000)
     parser.add_argument("--upload-limit", type=int, default=49_000_000)
     args = parser.parse_args()
+    trace = []
     try:
-        result = {"ok": True, "post": download(args.url, args.folder, args.maximum, args.upload_limit)}
+        result = {"ok": True, "post": download(args.url, args.folder, args.maximum, args.upload_limit, trace=trace)}
     except BotProblem as exc:
         result = {"ok": False, "error": str(exc)}
-    except Exception:
-        result = {"ok": False, "error": "No se pudo descargar el contenido. Prueba otro enlace público."}
+    except Exception as exc:
+        trace.append("proceso:" + reason_for(exc))
+        result = {"ok": False, "error": failure_message(trace)}
+    result["trace"] = list(dict.fromkeys(trace))[:12]
     args.folder.mkdir(parents=True, exist_ok=True)
     (args.folder / "resultado.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     return 0 if result["ok"] else 1

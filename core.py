@@ -123,8 +123,10 @@ class Settings:
 
     @classmethod
     def load(cls, path: Path = BASE / ".env") -> "Settings":
-        # The local file takes priority over stale hosting environment variables.
-        source = {**os.environ, **{k: v for k, v in dotenv_values(path).items() if v is not None}}
+        # Render is configured on the dashboard. Never grant access from a stale local .env.
+        source = dict(os.environ)
+        if not (source.get("RENDER") or source.get("RENDER_EXTERNAL_URL")):
+            source.update({k: v for k, v in dotenv_values(path).items() if v is not None})
         token = source.get("BOT_TOKEN", "").strip()
         if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", token):
             raise BotProblem("Falta un BOT_TOKEN válido. Ejecuta: .venv/bin/python configurar.py")
