@@ -11,11 +11,10 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
-import yt_dlp
 
 from core import BotProblem, extract_links
 
-USER_AGENT = "XTelegramArchive/1.6 (small personal downloader)"
+USER_AGENT = "XTelegramArchive/1.7 (small personal downloader)"
 PUBLIC_APIS = (
     ("Fx-v2", "https://api.fxtwitter.com/2/status/"),
     ("Vx", "https://api.vxtwitter.com/i/status/"),
@@ -227,7 +226,8 @@ def _read_item(client, item, index, folder, maximum, source, trace, failed):
                 attrs = probe(path)
                 if not attrs["width"] or not attrs["height"] or attrs["duration"] <= 0:
                     raise SourceError("INCOMPLETO")
-            return {"path": str(path), "kind": kind, "label": f"Archivo {index}"}
+            return {"path": str(path), "kind": kind, "label": f"Archivo {index}",
+                    **({"_probe": attrs} if kind == "video" else {})}
         except Exception as exc:
             path.unlink(missing_ok=True)
             reason = reason_for(exc)
@@ -298,6 +298,8 @@ class QuietLogger:
 
 def ytdlp_download(url: str, folder: Path, maximum: int, *, trace=None) -> dict:
     """Allow X/Twitter posts only. Do not follow arbitrary links from a post."""
+    import yt_dlp  # Load this fallback only if the direct sources didn't work.
+
     trace = [] if trace is None else trace
     for api in ("graphql", "syndication"):
         source = f"yt-dlp/{api}"
@@ -329,19 +331,22 @@ def ytdlp_download(url: str, folder: Path, maximum: int, *, trace=None) -> dict:
                            if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov"))
             if not files:
                 raise SourceError("SIN_VIDEO")
-            for path in files:
+            media = []
+            for i, path in enumerate(files, 1):
                 if path.stat().st_size > maximum:
                     raise SourceError("TAMANO")
-                if probe(path)["duration"] <= 0:
+                attrs = probe(path)
+                if attrs["duration"] <= 0:
                     raise SourceError("INCOMPLETO")
+                media.append({"path": str(path), "kind": "video", "_probe": attrs,
+                              "label": f"Video {i}/{len(files)}"})
             first = entries[0] if entries else info
             return {
                 "url": url,
                 "author": info.get("uploader") or first.get("uploader"),
                 "handle": info.get("uploader_id") or first.get("uploader_id"),
                 "text": info.get("description") or first.get("description") or "",
-                "media": [{"path": str(p), "kind": "video", "label": f"Video {i}/{len(files)}"}
-                          for i, p in enumerate(files, 1)],
+                "media": media,
                 "provider": source,
                 "warnings": ["Se recuperó video; no se pudo comprobar si había fotos adicionales."],
             }
@@ -367,11 +372,12 @@ def probe(path: Path) -> dict:
     }
 
 
-def split_video(path: Path, maximum: int) -> list[Path]:
+def split_video(path: Path, maximum: int, *, duration=None) -> list[Path]:
     """Split at keyframes without re-encoding. Check actual bytes of every part."""
     if path.stat().st_size <= maximum:
         return [path]
-    duration = probe(path)["duration"]
+    if duration is None:
+        duration = probe(path)["duration"]
     if duration <= 0:
         raise BotProblem("No se pudo medir la duración para dividir el video.")
     segment_time = max(0.25, duration * maximum / path.stat().st_size * 0.72)
@@ -425,9 +431,10 @@ def download(url: str, folder: Path, maximum: int, upload_limit: int, *, trace=N
                     raise BotProblem(f"{media['label']}: la imagen original supera los 49 MB.")
                 prepared.append(media)
                 continue
-            parts = split_video(path, upload_limit)
+            original = media.pop("_probe", None) or probe(path)
+            parts = split_video(path, upload_limit, duration=original["duration"])
             for number, part in enumerate(parts, 1):
-                attributes = probe(part)
+                attributes = original if part == path else probe(part)
                 label = media["label"]
                 if len(parts) > 1:
                     label += f" · Parte {number}/{len(parts)} · sin recomprimir"

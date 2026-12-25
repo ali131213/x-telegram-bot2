@@ -12,6 +12,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 from io import BytesIO
 from collections import Counter
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import set_key
-from telegram import BotCommand, BotCommandScopeChat, MessageOriginChannel, Update
+from telegram import BotCommand, BotCommandScopeChat, InputFile, MessageOriginChannel, Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
@@ -31,7 +32,7 @@ from core import (
 )
 
 LOG = logging.getLogger("xbot")
-VERSION = "1.6"
+VERSION = "1.7"
 
 
 @dataclass
@@ -56,12 +57,15 @@ class LegacyService:
         self.queue: asyncio.Queue[Job] = asyncio.Queue()
         self.users: Counter[int] = Counter()
         self.tasks: list[asyncio.Task] = []
+        self.menu_task: asyncio.Task | None = None
+        self.started_at = time.monotonic()
+        self.webhook_error = ""
         self.archive_wakeup = asyncio.Event()
         self.active = False
         self.last_download = "sin pruebas ni descargas desde el arranque"
         self.notices = Notices(self)
 
-    async def startup(self, app: Application):
+    async def configure_menus(self, app: Application):
         public_commands = [
             BotCommand("start", "Descargar de X/Twitter"),
             BotCommand("ayuda", "Cómo usar el bot"),
@@ -71,7 +75,7 @@ class LegacyService:
             async with asyncio.timeout(8):
                 await app.bot.set_my_commands(public_commands)
         except (TelegramError, TimeoutError) as exc:
-            LOG.warning("Menú de Telegram aplazado: %s. Se continúa el arranque.", type(exc).__name__)
+            LOG.warning("Menú de Telegram no actualizado: %s.", type(exc).__name__)
         if self.cfg.owner_id:
             try:
                 await asyncio.wait_for(app.bot.set_my_commands(
@@ -96,6 +100,10 @@ class LegacyService:
                 ), timeout=8)
             except (TelegramError, TimeoutError) as exc:
                 LOG.warning("No se pudo configurar el menú del dueño: %s", type(exc).__name__)
+
+    async def startup(self, app: Application):
+        # The menus are optional and finish normally. Never count them as workers.
+        self.menu_task = asyncio.create_task(self.configure_menus(app), name="menus")
         self.tasks = [
             asyncio.create_task(self.download_loop(app), name="descargas"),
             asyncio.create_task(self.archive_loop(app), name="archivo"),
@@ -109,6 +117,9 @@ class LegacyService:
 
     async def shutdown(self, app: Application):
         await self.notices.shutdown()
+        if self.menu_task:
+            self.menu_task.cancel()
+            await asyncio.gather(self.menu_task, return_exceptions=True)
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -146,10 +157,13 @@ class LegacyService:
         text = "✅ Bot activo."
         if self.is_owner(update):
             counts = self.store.inbox_counts()
+            minutes, secs = divmod(int(time.monotonic() - self.started_at), 60)
             text += (
                 f"\nVersión: v{VERSION}"
+                f"\nDesde el arranque: {minutes} min {secs} s"
                 f"\nRecepción: {'activa' if self.workers_ok() else 'revisar servicio'}"
                 f"\nWebhook: {self.webhook_state}"
+                f"\nÚltimo error de entrega informado: {self.webhook_error or 'ninguno informado'}"
                 f"\nPendientes en Telegram (última consulta): {self.webhook_pending if self.webhook_pending is not None else 'sin datos'}"
                 f"\nRecepciones pendientes: {counts.get('pending',0)} · agotadas: {counts.get('failed',0)}"
                 f"\nDescarga en curso: {'sí' if self.active else 'no'}"
@@ -161,6 +175,7 @@ class LegacyService:
                 f"\nRegistro persistente: {'PostgreSQL' if self.store.persistent else 'SQLite local temporal en Render'}"
             )
         await update.effective_message.reply_text(text)
+        LOG.info("Telegram: respuesta de estado aceptada por la API.")
 
     async def alias_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not self.is_owner(update):
@@ -321,10 +336,12 @@ class LegacyService:
 
 
     async def edit_status(self, app: Application, job: Job, text: str):
-        with contextlib.suppress(TelegramError):
-            await app.bot.edit_message_text(
-                chat_id=job.chat_id, message_id=job.status_message_id, text=text,
-            )
+        # A cosmetic progress update must not hold the only download slot.
+        with contextlib.suppress(TelegramError, TimeoutError):
+            async with asyncio.timeout(6):
+                await app.bot.edit_message_text(
+                    chat_id=job.chat_id, message_id=job.status_message_id, text=text,
+                )
 
     async def run_downloader(self, job: Job, folder: Path, *, maximum: int | None = None) -> dict:
         args = [
@@ -379,9 +396,12 @@ class LegacyService:
         for attempt in range(3):
             try:
                 with path.open("rb") as file:
+                    # HTTPX streams the open handle in chunks. Do not copy the
+                    # entire video into RAM before the first byte is sent.
+                    upload = InputFile(file, filename=path.name, read_file_handle=False)
                     if media["kind"] == "photo" and self.cfg.photo_mode == "foto":
                         try:
-                            sent = await app.bot.send_photo(photo=file, **base)
+                            sent = await app.bot.send_photo(photo=upload, **base)
                             return sent, "photo", sent.photo[-1].file_id, {}
                         except BadRequest:
                             # Large images and uncommon dimensions can be sent as originals.
@@ -392,12 +412,12 @@ class LegacyService:
                             if media.get(key)
                         }
                         try:
-                            sent = await app.bot.send_video(video=file, supports_streaming=True, **extra, **base)
+                            sent = await app.bot.send_video(video=upload, supports_streaming=True, **extra, **base)
                             return sent, "video", sent.video.file_id, extra
                         except BadRequest:
                             file.seek(0)
                     sent = await app.bot.send_document(
-                        document=file, filename=path.name, disable_content_type_detection=True, **base,
+                        document=upload, filename=path.name, disable_content_type_detection=True, **base,
                     )
                     return sent, "document", sent.document.file_id, {}
             except RetryAfter as exc:
@@ -439,8 +459,9 @@ def build_application(cfg: Settings, *, polling: bool = True, request=None) -> A
         builder = builder.request(request)
     else:
         builder = (
-            builder.connect_timeout(30).read_timeout(120)
-            .write_timeout(300).pool_timeout(30).connection_pool_size(8)
+            # Text commands need short timeouts; upload() has its own larger ones.
+            builder.connect_timeout(6).read_timeout(12)
+            .write_timeout(12).pool_timeout(4).connection_pool_size(8)
         )
     app = builder.build()
     app.bot_data["service"] = service
